@@ -1,6 +1,6 @@
 import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
-import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
+import type { ActionResult, ActionOutcome, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
 
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -27,11 +27,12 @@ export function listEntries(key: string, filters: Record<string, string> = {}): 
 export function createEntry(key: string, values: Record<string, string>): ActionResult {
   const meta = moduleMeta(key)
   const domain = domainFor(key)
-  const missing = domain.validate(values)
+  const prepared = domain.prepareValues ? domain.prepareValues(values) : values
+  const missing = domain.validate(prepared)
   if (missing.length) {
     return { ok: false, message: `校验失败：${missing.join('、')}` }
   }
-  const crossIssues = domain.validateCrossModule ? domain.validateCrossModule(values) : []
+  const crossIssues = domain.validateCrossModule ? domain.validateCrossModule(prepared) : []
   if (crossIssues.length) {
     const warnings = crossIssues.join('; ')
     if (!warnings.includes('未找到')) {
@@ -42,12 +43,13 @@ export function createEntry(key: string, values: Record<string, string>): Action
   const id = Math.max(0, ...rows.map((row) => Number(row.id) || 0)) + 1
   const entry: EntryRow = {
     id,
-    ...Object.fromEntries(meta.fields.map((field) => [field, values[field]?.trim() ?? ''])),
+    ...Object.fromEntries(meta.fields.map((field) => [field, prepared[field]?.trim() ?? ''])),
     status: meta.statuses[0],
     pending: true,
     abnormal: false,
   }
   saveRows(key, [...rows, entry])
+  domain.afterChange?.()
   const extraMsg = crossIssues.length ? ` (跨模块提示：${crossIssues.join(', ')})` : ''
   return { ok: true, message: `${meta.entity}已登记${extraMsg}` }
 }
@@ -67,6 +69,30 @@ export function runAction(key: string, id: number, action: string): ActionResult
       return { ok: false, message: hold.message }
     }
   }
+
+  // 领域层可以给出更细的受理结论（例如比较待办的批准是否还能延续）。
+  const outcome: ActionOutcome | null = domain.handleAction
+    ? domain.handleAction(rows[index], action, rows)
+    : null
+  if (outcome) {
+    const changedRow: EntryRow = outcome.fields || outcome.status || outcome.abnormal !== undefined
+      ? {
+        ...rows[index],
+        ...(outcome.fields ?? {}),
+        ...(outcome.status !== undefined ? { status: outcome.status } : {}),
+        ...(outcome.abnormal !== undefined ? { abnormal: outcome.abnormal } : {}),
+        ...(outcome.pending !== undefined ? { pending: outcome.pending } : {}),
+      }
+      : rows[index]
+    if (changedRow !== rows[index]) {
+      const next = [...rows]
+      next[index] = changedRow
+      saveRows(key, next)
+      domain.afterChange?.()
+    }
+    return { ok: outcome.ok, message: outcome.message }
+  }
+
   const lastStatus = meta.statuses[meta.statuses.length - 1]
   const updated: EntryRow = {
     ...rows[index],
@@ -77,6 +103,7 @@ export function runAction(key: string, id: number, action: string): ActionResult
   const next = [...rows]
   next[index] = updated
   saveRows(key, next)
+  domain.afterChange?.()
 
   // 跨模块联动: 确认剖面后同步更新基线
   if (key === 'profile' && action === '确认剖面') {
@@ -259,4 +286,26 @@ export function getAggregations(key: string): Record<string, unknown> | null {
     return domain.aggregations(listRows(key))
   }
   return null
+}
+
+/**
+ * 采集当前浏览器的一次首绘并登记为绘制事件。
+ * 每次调用都重新读取 Paint Timing，后台标签页/不支持/0ms 都不会沿用旧轮次结果。
+ */
+export function capturePaint(input: { document: string; round: string; element?: string; registeredPrefix?: string }): ActionResult & { created?: number } {
+  const domain = domainFor('paint') as unknown as {
+    capturePaintSample?: (sampleInput: { document: string; round: string; element?: string; registeredPrefix?: string }) =>
+      { ok: boolean; message: string; created: number }
+  }
+  if (typeof domain.capturePaintSample !== 'function') {
+    return { ok: false, message: '绘制事件模块未提供首绘采集能力' }
+  }
+  const result = domain.capturePaintSample(input)
+  return result
+}
+
+/** 记录其它模块（例如比较待办）变化后需要联动到的跨模块回写。 */
+export function applyCrossModuleSync(moduleKey: string): void {
+  const domain = domainFor(moduleKey)
+  domain.afterChange?.()
 }

@@ -21,6 +21,9 @@
         <button class="btn ghost" data-testid="reset-module" type="button" @click="resetModule">
           重置数据
         </button>
+        <button v-if="meta.key === 'paint'" class="btn" data-testid="capture-paint" type="button" @click="openCapture">
+          采集首绘
+        </button>
       </div>
     </header>
 
@@ -122,8 +125,32 @@
       </form>
     </div>
 
+    <div v-if="showCapture" class="modal-backdrop" data-testid="capture-modal">
+      <form class="modal" @submit.prevent="submitCapture">
+        <h3>采集当前浏览器首绘</h3>
+        <p class="page-desc">每次采集都会重新读取 Paint Timing；后台标签页、不支持首绘或耗时无效都会按实测分类落库，不会记为0ms，也不会沿用其它轮次的结果。</p>
+        <label class="create-field">
+          <span>所属剖面/文档</span>
+          <input v-model="captureValues.document" data-testid="capture-document" placeholder="例如 生产图册" required />
+        </label>
+        <label class="create-field">
+          <span>采样轮次</span>
+          <input v-model="captureValues.round" data-testid="capture-round" placeholder="例如 R1" required />
+        </label>
+        <label class="create-field">
+          <span>涉及元素</span>
+          <input v-model="captureValues.element" data-testid="capture-element" placeholder="#root" />
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="showCapture = false">取消</button>
+          <button class="btn primary" data-testid="submit-capture" type="submit">采样并登记</button>
+        </div>
+      </form>
+    </div>
+
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
+      <span v-if="noticeMessage" class="notice-text">{{ noticeMessage }}</span>
       <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
     </footer>
   </section>
@@ -133,6 +160,7 @@
 import { computed, onMounted, ref } from 'vue'
 
 import {
+  capturePaint,
   createEntry,
   crossModuleAnalysis,
   detectAnomalies,
@@ -152,11 +180,14 @@ const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
+const noticeMessage = ref('')
 const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const showCapture = ref(false)
+const captureValues = ref({ document: '', round: 'R1', element: '' })
 const crossModuleData = ref<{ name: string; count: number }[]>([])
 const aggregationData = ref<Record<string, unknown> | null>(null)
 const anomalies = ref<{ rowId: number; message: string }[]>([])
@@ -253,6 +284,30 @@ function openCreate() {
   showCreate.value = true
 }
 
+function openCapture() {
+  captureValues.value = { document: '', round: 'R1', element: '' }
+  errorMessage.value = ''
+  showCapture.value = true
+}
+
+async function submitCapture() {
+  errorMessage.value = ''
+  noticeMessage.value = ''
+  try {
+    const result = capturePaint({
+      document: captureValues.value.document,
+      round: captureValues.value.round,
+      element: captureValues.value.element,
+    })
+    if (!result.ok) throw new Error(result.message)
+    noticeMessage.value = result.message
+    showCapture.value = false
+    await reload()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '首绘采集失败'
+  }
+}
+
 async function submitCreate() {
   creating.value = true
   errorMessage.value = ''
@@ -270,12 +325,15 @@ async function submitCreate() {
 
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  noticeMessage.value = ''
   try {
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
+    noticeMessage.value = result.message
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
+    await reload()
   }
 }
 
